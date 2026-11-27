@@ -27,6 +27,19 @@ const TEXT_MAX_BYTES = 65_536;
 const SCREENSHOT_LIMIT = { max: 4, max_bytes: 524_288 };
 const DASHBOARD_LIMIT = { max_files: 400, max_bytes: 4_194_304 };
 const SHOT_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+/** The screenshot gate's own limits: each image at most 512 KiB, long edge at most
+ * 1440 px, short edge at least 800 px. The dossier's caps refuse an oversize
+ * file, but a wrong shape only fails the gate, so check the shape here too. */
+const SHOT_MAX_BYTES = 524_288;
+const SHOT_LONG_EDGE = 1440;
+const SHOT_SHORT_EDGE = 800;
+
+/** A PNG's pixel size out of its IHDR chunk, or null when it is not a PNG. */
+function pngSize(bytes: Buffer): { width: number; height: number } | null {
+  if (bytes.length < 33 || bytes.readUInt32BE(0) !== 0x89504e47 || bytes.readUInt32BE(4) !== 0x0d0a1a0a) return null;
+  if (bytes.toString('ascii', 12, 16) !== 'IHDR') return null;
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
 
 /** The value after `--name value` or `--name=value`, else `fallback`. */
 function flag(name: string, fallback: string): string {
@@ -80,6 +93,15 @@ if (shots.length < 3) {
 }
 for (const name of shots) {
   if (!SHOT_NAME.test(name)) fail(`screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters`);
+  const bytes = readFileSync(join(outDir, 'screenshots', name));
+  if (bytes.length > SHOT_MAX_BYTES) fail(`screenshots/${name} is ${bytes.length} bytes, over the 512 KiB a screenshot may be`);
+  const size = pngSize(bytes);
+  if (size === null) fail(`screenshots/${name} is not a PNG`);
+  const longEdge = Math.max(size.width, size.height);
+  const shortEdge = Math.min(size.width, size.height);
+  if (longEdge > SHOT_LONG_EDGE || shortEdge < SHOT_SHORT_EDGE) {
+    fail(`screenshots/${name} is ${size.width}x${size.height}: the long edge must be at most ${SHOT_LONG_EDGE} px and the short edge at least ${SHOT_SHORT_EDGE} px`);
+  }
 }
 
 // The dossier is written last: the scorer rebuilds it from this /output and
