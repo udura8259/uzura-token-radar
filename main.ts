@@ -1,4 +1,4 @@
-// Token Radar (radar-2): the entrypoint the grader runs.
+// Token Radar (radar-3): the entrypoint the grader runs.
 //
 // Reads the sealed DefiLlama snapshot (default /input/snapshot.json), scores the
 // pre-token protocols with the model in lib/model.ts, and writes the ranked board,

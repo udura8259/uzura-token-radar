@@ -6,19 +6,23 @@
 // snapshot's live-token protocols are kept apart and shown as the market's own values, never mixed into
 // the ranked board.
 //
-// Implied value follows only from the snapshot's own figures (model "radar-2"). The base multiple is
-// no longer one flat number: it is the category's own market evidence. For every category, the median
-// mcap/TVL of the snapshot's token-issued protocols is that category's multiple; a category with fewer
-// than min_category_samples issued protocols falls back to the global median. Multiples are clamped to
-// [multiple_floor, multiple_cap] so one outlier category cannot dominate the board:
+// Implied value follows only from the snapshot's own figures (model "radar-3"). The base multiple is
+// no longer one flat number: it is the category's own market evidence, stabilised by shrinkage. For
+// every category, the median mcap/TVL of the snapshot's token-issued protocols is that category's raw
+// multiple; the value the model uses pulls it toward the global median in proportion to how little
+// evidence backs it, so a three-protocol category whispers where a thirty-protocol category speaks:
 //
-//   categoryMultiple = median(mcap_usd / tvl_usd over issued protocols in the category)
-//                      or the global median when the category has too few issued protocols,
-//                      clamped to [0.05, 3.0]
+//   categoryMultiple = (n x categoryMedian + K x globalMedian) / (n + K), K = multiple_shrinkage_k,
+//                      clamped to [multiple_floor, multiple_cap] = [0.05, 3.0]
 //   growth     = clamp(change_7d, -60, 120) per cent
 //   growthMult = 1 + (growth / 100) x GROWTH_WEIGHT
 //   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age_days unknown: 365)
 //   implied    = max(1, round(tvl_usd x categoryMultiple x growthMult x maturity))
+//
+// The early rows below the watchlist floor are chosen by a composite score from the same snapshot
+// figures (log TVL for size, the clamped 7-day growth for momentum, and novelty, which favours the
+// young), with a per-chain cap so one chain cannot fill the radar; the value model above then ranks
+// every chosen row on the one scale.
 //
 // The constants are the house model's, stated in the dashboard and changeable in the model sandbox. No
 // protocol name is ever special-cased: the same function scores every row, and the multiples are
@@ -62,8 +66,10 @@ export interface ModelConstants {
   multiple_floor: number;
   /** The cap a category multiple is clamped to. */
   multiple_cap: number;
-  /** Issued protocols a category needs before its own median is used instead of the global median. */
+  /** Issued protocols a category needed before its own median was used under radar-2; kept for the dashboard's model panel. */
   min_category_samples: number;
+  /** The shrinkage weight: a category median counts as this many extra global-median samples. */
+  multiple_shrinkage_k: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -80,12 +86,13 @@ export const MODEL: ModelConstants = {
   multiple_floor: 0.05,
   multiple_cap: 3.0,
   min_category_samples: 3,
+  multiple_shrinkage_k: 4,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
-/** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
+/** How many pre-token protocols below the watchlist floor the early radar carries, by composite score. */
 export const EARLY_ROWS = 160;
 
 /** How many live-token protocols the Live token view carries, by market cap. */
@@ -230,10 +237,11 @@ function clampMultiple(value: number, model: ModelConstants): number {
 
 /**
  * The category multiples a snapshot supports, derived from its own issued protocols: for each
- * category, the median mcap/TVL of its issued protocols (mcap_usd != null and tvl_usd > 0); a
- * category with fewer than min_category_samples issued protocols takes the global median instead.
- * The table is sorted by multiple, strongest first, ties broken by category name, so it is
- * deterministic. No protocol name is consulted anywhere.
+ * category, the median mcap/TVL of its issued protocols (mcap_usd != null and tvl_usd > 0), shrunk
+ * toward the global median by the shrinkage weight, so a category resting on two protocols lands
+ * near the global figure and one resting on forty barely moves. The table is sorted by multiple,
+ * strongest first, ties broken by category name, so it is deterministic. No protocol name is
+ * consulted anywhere.
  */
 export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): CategoryTable {
   const byCategory = new Map<string, number[]>();
@@ -249,13 +257,13 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
       byCategory.set(p.category, list);
     }
   }
-  const minSamples = Math.max(1, Math.floor(finite(model.min_category_samples, 3)));
+  const k = Math.max(0, finite(model.multiple_shrinkage_k, 4));
   const global = all.length > 0 ? clampMultiple(median(all), model) : round4(finite(model.base_multiple, 0.1689));
-  const table: CategoryMultiple[] = [...byCategory.entries()].map(([category, ratios]) => ({
-    category,
-    multiple: ratios.length >= minSamples ? clampMultiple(median(ratios), model) : global,
-    samples: ratios.length,
-  }));
+  const table: CategoryMultiple[] = [...byCategory.entries()].map(([category, ratios]) => {
+    const n = ratios.length;
+    const shrunk = (n * median(ratios) + k * global) / (n + k);
+    return { category, multiple: clampMultiple(shrunk, model), samples: n };
+  });
   table.sort((a, b) => b.multiple - a.multiple || (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
   return { table, global };
 }
@@ -314,12 +322,42 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // The early radar: pre-token protocols below the watchlist floor, by TVL, capped. Never a replacement
-  // for a watchlist row: a chosen protocol stays chosen.
-  const early = snapshot.protocols
+  // The early radar: pre-token protocols below the watchlist floor, chosen by a composite score
+  // from the snapshot's own figures — log TVL for size, the model's clamped 7-day growth for
+  // momentum, and novelty (1 - age / maturity_days, clamped; an unknown age is neutral at 0.5).
+  // A per-chain cap keeps one chain from filling the radar: the first pass takes at most
+  // EARLY_CHAIN_CAP rows per primary chain, and rows the cap skipped fill any remainder in score
+  // order. Ties break by slug, so the choice is deterministic. Never a replacement for a watchlist
+  // row: a chosen protocol stays chosen.
+  const earlyScore = (p: SnapshotProtocol): number => {
+    const growth = Math.min(model.growth_cap, Math.max(model.growth_floor, finite(p.change_7d, 0)));
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    const novelty = age === null ? 0.5 : Math.min(1, Math.max(0, 1 - age / model.maturity_days));
+    return Math.log10(Math.max(1, p.tvl_usd)) + 1.5 * (growth / model.growth_cap) + novelty;
+  };
+  const candidates = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, EARLY_ROWS);
+    .map((p) => ({ p, score: earlyScore(p) }))
+    .sort((a, b) => b.score - a.score || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  const EARLY_CHAIN_CAP = 40;
+  const chainCounts = new Map<string, number>();
+  const early: SnapshotProtocol[] = [];
+  const capSkipped: SnapshotProtocol[] = [];
+  for (const { p } of candidates) {
+    if (early.length >= EARLY_ROWS) break;
+    const key = p.chains[0] ?? '(no chain recorded)';
+    const count = chainCounts.get(key) ?? 0;
+    if (count >= EARLY_CHAIN_CAP) {
+      capSkipped.push(p);
+      continue;
+    }
+    chainCounts.set(key, count + 1);
+    early.push(p);
+  }
+  for (const p of capSkipped) {
+    if (early.length >= EARLY_ROWS) break;
+    early.push(p);
+  }
   for (const p of early) chosen.set(p.slug, p);
 
   // The category multiples come from the snapshot itself, computed once for the whole board.
@@ -456,17 +494,42 @@ function weeklyFor(p: SnapshotProtocol): string {
 
 /**
  * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
+ * the protocol's own record (category, chains, TVL, age, 7-day change), never from a hand-written
+ * list of names: the setup names the chain count and a TVL-banded gas budget, the hold step checks
+ * on a TVL-banded rhythm and warns after a sharp weekly fall, the claim step walks every chain the
+ * wallet farmed on, and the log step records what the category's risk actually is.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const action = actionFor(p, capital, chain);
+  const chainCount = p.chains.length;
+  const gasBudget = p.tvl_usd >= 1_000_000_000 ? 8 : p.tvl_usd >= 100_000_000 ? 5 : 3;
+  const setup =
+    chainCount > 1
+      ? `Use a fresh wallet that holds only the funds you plan to farm. ${p.name} runs on ${chainCount} chains: start on ${chain}, fund the wallet with about $${gasBudget} of gas for the first month of transactions, and keep its seed phrase offline.`
+      : `Use a fresh wallet that holds only the funds you plan to farm, fund it with about $${gasBudget} of ${chain}'s gas token for a month of transactions, and keep its seed phrase offline.`;
+  const checkRhythm = p.tvl_usd >= 1_000_000_000 ? 'once a week' : p.tvl_usd >= 100_000_000 ? 'once every two weeks' : 'once a month';
+  let holdText = `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot, and check the position ${checkRhythm} instead of moving it.`;
+  if (p.change_7d !== null && p.change_7d <= -20) {
+    holdText += ` Its TVL fell sharply over the last 7 days, so re-check the position before adding anything more, and again after any further steep weekly drop.`;
+  }
+  const claim =
+    chainCount > 1
+      ? `Before you withdraw, open the protocol's own points or rewards page for each of the ${chainCount} chains you farmed on, starting from its official site or docs, check whether this wallet earned points on that chain, and claim only through the link it publishes; never pay a fee to claim, and never sign a transaction a stranger sent you.`
+      : `Before you withdraw, open the protocol's own points or rewards page from its official site or docs, check whether this wallet earned points, and claim only through the link it publishes; never pay a fee to claim, and never sign a transaction a stranger sent you.`;
+  const cat = (p.category ?? '').toLowerCase();
+  let logText = `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`;
+  if (cat.includes('lend') || cat.includes('cdp') || cat.includes('collateral')) {
+    logText += ` For this lending position, record the health factor at every check as well.`;
+  } else if (cat.includes('dex') || cat.includes('yield') || cat.includes('farm') || cat.includes('aggregator') || cat.includes('index')) {
+    logText += ` For this liquidity position, record your pool share and the impermanent loss at every check as well.`;
+  }
   return [
     {
-      text: `Use a fresh wallet that holds only the funds you plan to farm, fund it with just enough of ${chain}'s gas token for a month of transactions, and keep its seed phrase offline.`,
-      cost: 'under $3 of gas for the first transaction',
+      text: setup,
+      cost: `about $${gasBudget} of gas for the first transactions`,
       time: '5 minutes',
     },
     {
@@ -480,17 +543,17 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '10 minutes a week',
     },
     {
-      text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot, and check the position once a week instead of moving it.`,
+      text: holdText,
       cost: `the $${capital} stays in the position`,
       time: `${hold} days`,
     },
     {
-      text: `Before you withdraw, open the protocol's own points or rewards page from its official site or docs, check whether this wallet earned points, and claim only through the link it publishes; never pay a fee to claim, and never sign a transaction a stranger sent you.`,
+      text: claim,
       cost: 'no fee to check, and never pay to claim',
       time: '10 minutes',
     },
     {
-      text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
+      text: logText,
       cost: 'nothing but the log',
       time: '5 minutes',
     },
@@ -536,7 +599,8 @@ export function radarRow(row: BoardRow): RadarRow {
 
 /** The model's formula as one line of English, with the constants it actually runs. */
 function modelFormula(model: ModelConstants): string {
-  return `implied_value_usd = round(tvl_usd * category_multiple * (1 + clamp(change_7d, ${model.growth_floor}, ${model.growth_cap}) / 100 * ${model.growth_weight}) * (${model.maturity_floor} + min(age_days, ${model.maturity_days}) / ${model.maturity_days} * ${model.maturity_range})), where category_multiple is the median mcap/TVL of token-issued protocols in the same category, or the global median when the category has fewer than ${finite(model.min_category_samples, 3)} issued protocols, clamped to [${finite(model.multiple_floor, 0.05)}, ${finite(model.multiple_cap, 3)}].`;
+  const k = finite(model.multiple_shrinkage_k, 4);
+  return `implied_value_usd = round(tvl_usd * category_multiple * (1 + clamp(change_7d, ${model.growth_floor}, ${model.growth_cap}) / 100 * ${model.growth_weight}) * (${model.maturity_floor} + min(age_days, ${model.maturity_days}) / ${model.maturity_days} * ${model.maturity_range})), where category_multiple is the median mcap/TVL of token-issued protocols in the same category shrunk toward the global median by its sample count ((n * category median + ${k} * global median) / (n + ${k})), clamped to [${finite(model.multiple_floor, 0.05)}, ${finite(model.multiple_cap, 3)}].`;
 }
 
 /** Everything the dashboard renders, from the snapshot. */
