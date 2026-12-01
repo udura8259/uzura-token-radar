@@ -192,6 +192,25 @@
     );
   }
 
+  var FLAG_LABELS = { sharp_drop: 'Sharp 7d drop', new_protocol: 'New protocol', thin_category: 'Thin category', single_chain: 'Single chain' };
+  function riskStrip() {
+    var s = DATA.risk_summary;
+    if (!s) return null;
+    function count(key, label) {
+      return el('span', null, el('b', { text: String(s[key] || 0) }), label);
+    }
+    return el('section', { class: 'panel risk-strip', 'aria-label': 'Risk flags across the board' },
+      el('h2', { text: 'Risk flags' }),
+      el('div', { class: 'risk-counts' },
+        count('sharp_drop', 'sharp 7d drop'),
+        count('new_protocol', 'new (under 90d)'),
+        count('thin_category', 'thin category'),
+        count('single_chain', 'single chain')
+      ),
+      el('span', { class: 'sub', text: 'Rows can carry more than one flag; each row\u2019s detail shows its own.' })
+    );
+  }
+
   function controls() {
     var categories = Array.from(new Set(rows.map(function (r) { return r.category || 'Other'; }))).sort();
     var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
@@ -396,6 +415,16 @@
       el('p', { class: 'sub', text: 'Model ' + (DATA.model_version || '') + ': the same function scores every protocol. This is an estimate, not a price.' })
     ));
     inner.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Why this row' }),
+      el('p', { class: 'thesis', text: row.thesis || 'No thesis was recorded for this row.' }),
+      el('div', { class: 'flags' },
+        (row.risk_flags && row.risk_flags.length)
+          ? row.risk_flags.map(function (f) { return el('span', { class: 'flag', text: FLAG_LABELS[f] || f }); })
+          : el('span', { class: 'sub', text: 'No risk flags on this row.' })
+      ),
+      el('p', { class: 'sub conf-line', text: 'Confidence ' + (typeof row.confidence === 'number' ? row.confidence.toFixed(2) : 'n/a') + ' — how much issued-protocol evidence backs this row\u2019s category multiple.' })
+    ));
+    inner.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
       el('ol', { class: 'steps' }, steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
@@ -417,6 +446,8 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(statsStrip());
+    var rs = riskStrip();
+    if (rs) shell.appendChild(rs);
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     var lower = el('div', { class: 'lower' });

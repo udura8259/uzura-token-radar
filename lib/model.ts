@@ -6,7 +6,7 @@
 // snapshot's live-token protocols are kept apart and shown as the market's own values, never mixed into
 // the ranked board.
 //
-// Implied value follows only from the snapshot's own figures (model "radar-3"). The base multiple is
+// Implied value follows only from the snapshot's own figures (model "radar-4"). The base multiple is
 // no longer one flat number: it is the category's own market evidence, stabilised by shrinkage. For
 // every category, the median mcap/TVL of the snapshot's token-issued protocols is that category's raw
 // multiple; the value the model uses pulls it toward the global median in proportion to how little
@@ -23,6 +23,13 @@
 // figures (log TVL for size, the clamped 7-day growth for momentum, and novelty, which favours the
 // young), with a per-chain cap so one chain cannot fill the radar; the value model above then ranks
 // every chosen row on the one scale.
+//
+// The radar-4 additions give every row its evidence in words. Each row carries a thesis built only
+// from the snapshot's figures (its TVL rank inside its category, its banded 7-day move, its age, its
+// chain count, and its implied multiple set against the category's raw median), risk flags for the
+// four dangers the snapshot itself can show (a sharp weekly fall, youth, a thin category, a single
+// chain), and a confidence score that counts how much evidence backs the row's multiple. The farm
+// plan sizes its position by that confidence and warns about the row's worst flag in its log step.
 //
 // The constants are the house model's, stated in the dashboard and changeable in the model sandbox. No
 // protocol name is ever special-cased: the same function scores every row, and the multiples are
@@ -90,7 +97,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by composite score. */
 export const EARLY_ROWS = 160;
@@ -103,6 +110,20 @@ export interface FarmStep {
   text: string;
   cost: string;
   time: string;
+}
+
+/**
+ * One danger the snapshot itself can show on a row, in the order the farm plan warns about them:
+ * a sharp weekly fall, youth, a category whose multiple rests on few issued protocols, one chain.
+ */
+export type RiskFlag = 'sharp_drop' | 'new_protocol' | 'thin_category' | 'single_chain';
+
+/** How many board rows carry each risk flag: the dashboard's risk summary strip. */
+export interface RiskSummary {
+  sharp_drop: number;
+  new_protocol: number;
+  thin_category: number;
+  single_chain: number;
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -121,6 +142,12 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  /** Why this row is on the radar, in one or two sentences of the snapshot's own figures. */
+  thesis: string;
+  /** The snapshot-visible dangers on this row, worst first; empty when none apply. */
+  risk_flags: RiskFlag[];
+  /** How much evidence backs this row's multiple, 0..1. */
+  confidence: number;
   model: {
     base_multiple: number;
     category_multiple: number;
@@ -145,6 +172,9 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  thesis: string;
+  risk_flags: RiskFlag[];
+  confidence: number;
   category_multiple: number;
   growth_multiplier: number;
   maturity_multiplier: number;
@@ -189,6 +219,7 @@ export interface RadarData {
   live: LiveRow[];
   category_multiples: CategoryMultiple[];
   global_multiple: number;
+  risk_summary: RiskSummary;
   model_formula: string;
 }
 
@@ -266,6 +297,161 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
   });
   table.sort((a, b) => b.multiple - a.multiple || (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
   return { table, global };
+}
+
+/** Digits with thousands separators, written out so the output never depends on ICU data. */
+function grouped(n: number): string {
+  return String(Math.round(Math.abs(n))).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/** A TVL or value in the dashboard's short form: $1.23B, $45.6M, $789K, else the grouped dollars. */
+function usdShort(n: number): string {
+  if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `$${Math.round(n / 1e3)}K`;
+  return `$${grouped(n)}`;
+}
+
+/** A signed percentage with two decimals, as the dashboard shows it. */
+function pct(n: number): string {
+  return `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
+}
+
+/** A multiple the way the dashboard writes it: at most three decimals, then an x. */
+function mult(n: number): string {
+  return `${(Math.round(n * 1000) / 1000).toString()}x`;
+}
+
+/**
+ * The raw category medians behind the shrunk multiples: the median mcap/TVL of each category's
+ * issued protocols, and the global median across all of them. The thesis quotes these, so a row's
+ * implied multiple is set against the market evidence itself, not the shrunk figure it was scored
+ * with. A category with no issued protocol has no entry; its rows quote the global median.
+ */
+export function categoryMedians(snapshot: Snapshot): { byCategory: Map<string, number>; global: number } {
+  const byCategory = new Map<string, number[]>();
+  const all: number[] = [];
+  for (const p of snapshot.protocols) {
+    if (p.mcap_usd === null || !(p.tvl_usd > 0)) continue;
+    const ratio = p.mcap_usd / p.tvl_usd;
+    if (!Number.isFinite(ratio)) continue;
+    all.push(ratio);
+    if (p.category !== null) {
+      const list = byCategory.get(p.category) ?? [];
+      list.push(ratio);
+      byCategory.set(p.category, list);
+    }
+  }
+  const medians = new Map<string, number>();
+  for (const [category, ratios] of byCategory) medians.set(category, round4(median(ratios)));
+  return { byCategory: medians, global: all.length > 0 ? round4(median(all)) : round4(MODEL.base_multiple) };
+}
+
+/** How many issued protocols a snapshot carries in all: the sample count a category-less row rests on. */
+function issuedCount(snapshot: Snapshot): number {
+  let n = 0;
+  for (const p of snapshot.protocols) if (p.mcap_usd !== null && p.tvl_usd > 0) n++;
+  return n;
+}
+
+/**
+ * Where each protocol stands inside its own category by TVL: its rank and the category's size.
+ * Every snapshot protocol in the category counts, issued or not; ties break by slug, so the ranks
+ * are deterministic. A protocol with no category recorded gets no entry.
+ */
+export function categoryTvlRanks(snapshot: Snapshot): Map<string, { rank: number; size: number }> {
+  const byCategory = new Map<string, SnapshotProtocol[]>();
+  for (const p of snapshot.protocols) {
+    if (p.category === null) continue;
+    const list = byCategory.get(p.category) ?? [];
+    list.push(p);
+    byCategory.set(p.category, list);
+  }
+  const ranks = new Map<string, { rank: number; size: number }>();
+  for (const list of byCategory.values()) {
+    const sorted = [...list].sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+    sorted.forEach((p, i) => ranks.set(p.slug, { rank: i + 1, size: sorted.length }));
+  }
+  return ranks;
+}
+
+/**
+ * The risk flags one row carries, worst first: a 7-day fall of 20% or more, an age under 90 days,
+ * a category whose multiple rests on fewer than five issued protocols, a single chain. Every test
+ * reads the snapshot's own figures; an unrecorded age is never guessed into the new-protocol flag,
+ * and a protocol with no chain recorded is not called single-chain.
+ */
+export function riskFlagsFor(p: SnapshotProtocol, age: number | null, categorySamples: number): RiskFlag[] {
+  const flags: RiskFlag[] = [];
+  if (p.change_7d !== null && p.change_7d <= -20) flags.push('sharp_drop');
+  if (age !== null && age < 90) flags.push('new_protocol');
+  if (categorySamples < 5) flags.push('thin_category');
+  if (p.chains.length === 1) flags.push('single_chain');
+  return flags;
+}
+
+/**
+ * How much evidence backs one row's multiple, 0..1: the category's issued sample count shrunk the
+ * same way the multiple itself is (n / (n + K)), plus 0.05 when the snapshot records a 7-day change
+ * for the protocol and 0.05 when it records a listing age, capped at 1. A row whose category has
+ * no issued protocol rests on the global count instead, the same fallback its multiple uses.
+ */
+export function confidenceFor(categorySamples: number, hasChange: boolean, age: number | null, model: ModelConstants = MODEL): number {
+  const k = Math.max(0, finite(model.multiple_shrinkage_k, 4));
+  const base = categorySamples / (categorySamples + k);
+  return round4(Math.min(1, base + (hasChange ? 0.05 : 0) + (age !== null ? 0.05 : 0)));
+}
+
+/** The 7-day move in banded words, from the snapshot's own figure. */
+function moveBand(v: number): string {
+  if (v <= -20) return 'fell sharply';
+  if (v <= -10) return 'fell steeply';
+  if (v <= -2) return 'eased';
+  if (v < 2) return 'was roughly flat';
+  if (v < 10) return 'edged up';
+  if (v < 30) return 'climbed';
+  return 'surged';
+}
+
+/** How an implied multiple stands against a median, in banded words for the ratio between them. */
+function multipleBand(ratio: number): string {
+  if (ratio >= 1.25) return 'well above';
+  if (ratio >= 1.05) return 'above';
+  if (ratio >= 0.95) return 'in line with';
+  if (ratio >= 0.8) return 'below';
+  return 'well below';
+}
+
+/**
+ * Why one protocol is on the radar, in two sentences of the snapshot's own figures: its TVL rank
+ * inside its category and its chain count, then its banded 7-day move, its age, and its implied
+ * multiple set against the raw median of its category (or the global median when the snapshot
+ * records no category, or the category has no issued protocol to take a median of). Nothing here
+ * is looked up anywhere else, and no figure is rounded into a claim it does not support.
+ */
+export function thesisFor(
+  p: SnapshotProtocol,
+  opts: { age: number | null; implied: number; median: number; medianScope: string; rankInfo: { rank: number; size: number } | null },
+): string {
+  const chains =
+    p.chains.length === 0
+      ? 'no chain is recorded for it'
+      : p.chains.length === 1
+        ? `it runs on a single chain (${p.chains[0]!})`
+        : `it runs on ${p.chains.length} chains`;
+  const head =
+    opts.rankInfo !== null && p.category !== null
+      ? `${p.name} holds ${usdShort(p.tvl_usd)} of TVL, #${opts.rankInfo.rank} of ${opts.rankInfo.size} in ${p.category} by TVL, and ${chains}.`
+      : `${p.name} holds ${usdShort(p.tvl_usd)} of TVL and ${chains}; the snapshot records no category for it.`;
+  const parts: string[] = [];
+  if (p.change_7d === null) parts.push('no 7-day change is recorded');
+  else parts.push(`TVL ${moveBand(p.change_7d)} at ${pct(p.change_7d)} over 7 days`);
+  parts.push(opts.age === null ? 'its listing age is unrecorded' : `it has run ${grouped(opts.age)} days with no token`);
+  if (p.tvl_usd > 0 && opts.median > 0) {
+    const impliedMultiple = opts.implied / p.tvl_usd;
+    parts.push(`its implied multiple of ${mult(impliedMultiple)} sits ${multipleBand(impliedMultiple / opts.median)} the ${opts.medianScope} median of ${mult(opts.median)}`);
+  }
+  return `${head} ${parts.join('; ')}.`;
 }
 
 /** The three multipliers and the implied value one protocol gets under `model`. */
@@ -363,37 +549,59 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   // The category multiples come from the snapshot itself, computed once for the whole board.
   const { table, global } = categoryMultiples(snapshot, model);
   const multiples = new Map(table.map((t) => [t.category, t.multiple]));
+  // The radar-4 evidence, also computed once: how many issued protocols back each category, the
+  // raw medians the theses quote, and every protocol's TVL rank inside its category.
+  const samples = new Map(table.map((t) => [t.category, t.samples]));
+  const globalSamples = issuedCount(snapshot);
+  const medians = categoryMedians(snapshot);
+  const tvlRanks = categoryTvlRanks(snapshot);
   const scored = [...chosen.values()].map((p) => {
     const multiple = p.category !== null ? multiples.get(p.category) ?? global : global;
     const { implied, growthPct, growthMult, maturityMult, age, categoryMultiple } = impliedValue(p, snapshot.as_of, model, multiple);
     return { p, implied, growthPct, growthMult, maturityMult, age, categoryMultiple };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    mcap_usd: s.p.mcap_usd,
-    listed_at: s.p.listed_at,
-    gecko_id: s.p.gecko_id,
-    symbol: s.p.symbol,
-    token_status: 'pre-token',
-    age_days: s.age,
-    implied_value_usd: s.implied,
-    model: {
-      base_multiple: s.categoryMultiple,
-      category_multiple: s.categoryMultiple,
-      growth_pct: s.growthPct,
-      growth_multiplier: round4(s.growthMult),
-      maturity_multiplier: round4(s.maturityMult),
+  return scored.map((s, i) => {
+    const n = s.p.category !== null ? (samples.get(s.p.category) ?? 0) : globalSamples;
+    const flags = riskFlagsFor(s.p, s.age, n);
+    const confidence = confidenceFor(n, s.p.change_7d !== null, s.age, model);
+    const categoryMedian = s.p.category !== null ? medians.byCategory.get(s.p.category) : undefined;
+    const thesis = thesisFor(s.p, {
+      age: s.age,
+      implied: s.implied,
+      median: categoryMedian ?? medians.global,
+      medianScope: categoryMedian !== undefined ? `${s.p.category}` : 'global',
+      rankInfo: tvlRanks.get(s.p.slug) ?? null,
+    });
+    return {
+      rank: i + 1,
+      slug: s.p.slug,
+      name: s.p.name,
+      category: s.p.category,
+      chains: s.p.chains,
+      tvl_usd: s.p.tvl_usd,
+      change_7d: s.p.change_7d,
+      mcap_usd: s.p.mcap_usd,
+      listed_at: s.p.listed_at,
+      gecko_id: s.p.gecko_id,
+      symbol: s.p.symbol,
+      token_status: 'pre-token' as const,
       age_days: s.age,
-    },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
-  }));
+      implied_value_usd: s.implied,
+      thesis,
+      risk_flags: flags,
+      confidence,
+      model: {
+        base_multiple: s.categoryMultiple,
+        category_multiple: s.categoryMultiple,
+        growth_pct: s.growthPct,
+        growth_multiplier: round4(s.growthMult),
+        maturity_multiplier: round4(s.maturityMult),
+        age_days: s.age,
+      },
+      farm_steps: farmSteps(s.p, s.age, confidence, flags).map(stepText),
+    };
+  });
 }
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
@@ -409,12 +617,15 @@ function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
-/** How much capital one farm position needs, from the protocol's own TVL. */
-function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 250;
-  if (p.tvl_usd >= 1_000_000_000) return 150;
-  if (p.tvl_usd >= 100_000_000) return 100;
-  return 50;
+/**
+ * How much capital one farm position needs: the protocol's TVL band sets the full size, and the
+ * row's confidence scales it — the full size at 0.7 or more, three quarters from 0.4 up, half
+ * below that — so a thinly evidenced row is farmed small until its multiple earns more trust.
+ */
+function capitalFor(p: SnapshotProtocol, confidence: number): number {
+  const base = p.tvl_usd >= 5_000_000_000 ? 250 : p.tvl_usd >= 1_000_000_000 ? 150 : p.tvl_usd >= 100_000_000 ? 100 : 50;
+  const factor = confidence >= 0.7 ? 1 : confidence >= 0.4 ? 0.75 : 0.5;
+  return Math.max(10, Math.round((base * factor) / 5) * 5);
 }
 
 /** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
@@ -492,24 +703,42 @@ function weeklyFor(p: SnapshotProtocol): string {
   return `Make one small qualifying action, such as a deposit, a swap or a vote, so the wallet stays active.`;
 }
 
+/** The log step's warning for a row's worst flag, in the priority the flags are stored in. */
+const FLAG_NOTES: Record<RiskFlag, string> = {
+  sharp_drop: ` Risk flag: its TVL fell at least 20% in the last 7 days, so re-check the protocol's own announcements before adding anything.`,
+  new_protocol: ` Risk flag: it is under 90 days old, so treat its figures as provisional and re-check them before sizing up.`,
+  thin_category: ` Risk flag: its category's multiple rests on fewer than five issued protocols, so treat the implied value as a rough guide.`,
+  single_chain: ` Risk flag: it runs on a single chain, so a problem on that chain reaches the whole position.`,
+};
+
 /**
  * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age, 7-day change), never from a hand-written
- * list of names: the setup names the chain count and a TVL-banded gas budget, the hold step checks
- * on a TVL-banded rhythm and warns after a sharp weekly fall, the claim step walks every chain the
- * wallet farmed on, and the log step records what the category's risk actually is.
+ * the protocol's own record (category, chains, TVL, age, 7-day change) and the radar-4 evidence on
+ * its row, never from a hand-written list of names: the setup names the chain count, a TVL-banded
+ * gas budget and a position size scaled by the row's confidence, the hold step checks on a
+ * TVL-banded rhythm and warns after a sharp weekly fall, the claim step walks every chain the
+ * wallet farmed on, and the log step records what the category's risk actually is and warns about
+ * the row's worst risk flag.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, confidence: number, flags: RiskFlag[]): FarmStep[] {
   const chain = chainOf(p);
-  const capital = capitalFor(p);
+  const capital = capitalFor(p, confidence);
   const hold = holdDaysFor(age);
   const action = actionFor(p, capital, chain);
   const chainCount = p.chains.length;
   const gasBudget = p.tvl_usd >= 1_000_000_000 ? 8 : p.tvl_usd >= 100_000_000 ? 5 : 3;
+  const band = confidence >= 0.7 ? 'high' : confidence >= 0.4 ? 'moderate' : 'low';
+  const sizing = ` Plan the position at about $${capital}: confidence in this row is ${band} (${confidence.toFixed(2)}), so ${
+    band === 'high'
+      ? 'the full size is reasonable'
+      : band === 'moderate'
+        ? 'start at this reduced size and add only after a clean check'
+        : 'keep the size small until more evidence backs the multiple'
+  }.`;
   const setup =
-    chainCount > 1
+    (chainCount > 1
       ? `Use a fresh wallet that holds only the funds you plan to farm. ${p.name} runs on ${chainCount} chains: start on ${chain}, fund the wallet with about $${gasBudget} of gas for the first month of transactions, and keep its seed phrase offline.`
-      : `Use a fresh wallet that holds only the funds you plan to farm, fund it with about $${gasBudget} of ${chain}'s gas token for a month of transactions, and keep its seed phrase offline.`;
+      : `Use a fresh wallet that holds only the funds you plan to farm, fund it with about $${gasBudget} of ${chain}'s gas token for a month of transactions, and keep its seed phrase offline.`) + sizing;
   const checkRhythm = p.tvl_usd >= 1_000_000_000 ? 'once a week' : p.tvl_usd >= 100_000_000 ? 'once every two weeks' : 'once a month';
   let holdText = `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot, and check the position ${checkRhythm} instead of moving it.`;
   if (p.change_7d !== null && p.change_7d <= -20) {
@@ -526,6 +755,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   } else if (cat.includes('dex') || cat.includes('yield') || cat.includes('farm') || cat.includes('aggregator') || cat.includes('index')) {
     logText += ` For this liquidity position, record your pool share and the impermanent loss at every check as well.`;
   }
+  if (flags.length > 0) logText += FLAG_NOTES[flags[0]!];
   return [
     {
       text: setup,
@@ -591,6 +821,9 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    thesis: row.thesis,
+    risk_flags: row.risk_flags,
+    confidence: row.confidence,
     category_multiple: row.model.category_multiple,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
@@ -600,7 +833,7 @@ export function radarRow(row: BoardRow): RadarRow {
 /** The model's formula as one line of English, with the constants it actually runs. */
 function modelFormula(model: ModelConstants): string {
   const k = finite(model.multiple_shrinkage_k, 4);
-  return `implied_value_usd = round(tvl_usd * category_multiple * (1 + clamp(change_7d, ${model.growth_floor}, ${model.growth_cap}) / 100 * ${model.growth_weight}) * (${model.maturity_floor} + min(age_days, ${model.maturity_days}) / ${model.maturity_days} * ${model.maturity_range})), where category_multiple is the median mcap/TVL of token-issued protocols in the same category shrunk toward the global median by its sample count ((n * category median + ${k} * global median) / (n + ${k})), clamped to [${finite(model.multiple_floor, 0.05)}, ${finite(model.multiple_cap, 3)}].`;
+  return `implied_value_usd = round(tvl_usd * category_multiple * (1 + clamp(change_7d, ${model.growth_floor}, ${model.growth_cap}) / 100 * ${model.growth_weight}) * (${model.maturity_floor} + min(age_days, ${model.maturity_days}) / ${model.maturity_days} * ${model.maturity_range})), where category_multiple is the median mcap/TVL of token-issued protocols in the same category shrunk toward the global median by its sample count ((n * category median + ${k} * global median) / (n + ${k})), clamped to [${finite(model.multiple_floor, 0.05)}, ${finite(model.multiple_cap, 3)}]. Each row's confidence is n / (n + ${k}) for its category's issued sample count n, plus 0.05 when a 7-day change is recorded and 0.05 when a listing age is recorded, capped at 1. Each row also carries a thesis (its TVL rank in its category, its banded 7-day move, its age, its chain count, and its implied multiple against the category's raw median) and risk flags derived only from the snapshot's own figures: sharp_drop (7-day change at or below -20%), new_protocol (under 90 days old), thin_category (fewer than five issued protocols in the category), single_chain.`;
 }
 
 /** Everything the dashboard renders, from the snapshot. */
@@ -609,6 +842,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const live = liveRows(snapshot);
   const { table, global } = categoryMultiples(snapshot, model);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const risk_summary: RiskSummary = { sharp_drop: 0, new_protocol: 0, thin_category: 0, single_chain: 0 };
+  for (const r of board) for (const f of r.risk_flags) risk_summary[f]++;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -625,6 +860,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live,
     category_multiples: table,
     global_multiple: global,
+    risk_summary,
     model_formula: modelFormula(model),
   };
   return { board, radar };
